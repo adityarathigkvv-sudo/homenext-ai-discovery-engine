@@ -171,8 +171,10 @@ def analyse_rules(review):
         "past_repeat_signal": past_repeat_signal,
         "pain_point_hypothesis": pain,
         "evidence_strength": evidence_strength,
-        "positive_evidence": evidence_sentences(text, POSITIVE),
-        "negative_evidence": evidence_sentences(text, NEGATIVE),
+        # Use polarity-filtered matches so a negated positive term such as
+        # "not fixed" cannot appear in the Positive evidence panel.
+        "positive_evidence": evidence_sentences(text, pos_hits),
+        "negative_evidence": evidence_sentences(text, neg_hits),
         "matched_positive_terms": pos_hits,
         "matched_negative_terms": neg_hits,
         "negated_positive_terms": negated_positive,
@@ -211,6 +213,9 @@ Review: {review}'''
     data.setdefault("past_repeat_signal", "Not established unless explicitly stated")
     data.setdefault("positive_evidence", [])
     data.setdefault("negative_evidence", [])
+    # Evidence must be verbatim text from the submitted review.
+    data["positive_evidence"] = [q for q in data["positive_evidence"] if isinstance(q, str) and q.strip() and q.strip() in review]
+    data["negative_evidence"] = [q for q in data["negative_evidence"] if isinstance(q, str) and q.strip() and q.strip() in review]
     data.setdefault("caveats", [])
     data.setdefault("secondary_themes", [])
     data["evidence_strength"] = "LLM-assessed; not calibrated"
@@ -222,7 +227,15 @@ def run_analysis(review, mode, api_key=None, model_name="gemini-2.5-flash"):
         try:
             return analyse_with_gemini(review, api_key, model_name), "Gemini analysis completed. Validate every output against the original text."
         except Exception as exc:
-            return analyse_rules(review), f"Gemini call failed ({type(exc).__name__}); transparent rules-based fallback was used."
+            # Show a useful diagnostic while ensuring the API key is never echoed.
+            detail = " ".join(str(exc).split())
+            if api_key:
+                detail = detail.replace(api_key, "[REDACTED API KEY]")
+            detail = detail[:500] if detail else "No additional error message was provided."
+            return analyse_rules(review), (
+                f"Gemini call failed ({type(exc).__name__}): {detail} "
+                "Transparent rules-based fallback was used."
+            )
     return analyse_rules(review), "Transparent rules-based analysis completed. No external API call was made."
 
 
@@ -300,7 +313,11 @@ with single_tab:
         result = st.session_state["active_result"]
         st.divider()
         st.subheader("Structured analysis")
-        st.success(st.session_state.get("analysis_notice", "Analysis completed."))
+        notice = st.session_state.get("analysis_notice", "Analysis completed.")
+        if notice.startswith("Gemini call failed"):
+            st.error(notice)
+        else:
+            st.success(notice)
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Sentiment", result.get("sentiment", "—"))
         m2.metric("Primary theme", result.get("primary_theme", "—"))
@@ -363,6 +380,7 @@ with single_tab:
 with batch_tab:
     st.subheader("Analyse multiple reviews")
     st.write("Upload a CSV containing a column named `review`, `text`, `feedback` or `comment`. The app creates a row-level output file for review and adjudication.")
+    st.info("Batch analysis currently uses the transparent rules-based baseline; Gemini is used only for single-review analysis.")
     uploaded = st.file_uploader("Upload review CSV", type=["csv"], key="batch_upload")
     if uploaded:
         try:
