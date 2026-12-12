@@ -1,3 +1,355 @@
+import json
+import re
+from datetime import datetime, timezone
+from io import BytesIO, StringIO
+
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="HomeNext | Review Intelligence", page_icon="🔎", layout="wide")
+
+# ----------------------------- Taxonomy ------------------------------------
+THEMES = {
+    "Appointment reliability & availability": [
+        "appointment", "slot", "available", "availability", "late", "delay", "delayed",
+        "reschedule", "cancel", "cancelled", "canceled", "wait", "waiting", "no show",
+        "did not arrive", "didn't arrive", "technician never came", "missed appointment",
+    ],
+    "Price / quote / payment transparency": [
+        "price", "pricing", "quote", "quoted", "charge", "charged", "cost", "expensive",
+        "refund", "payment", "hidden charge", "extra charge", "additional charge", "overcharged",
+        "not transparent", "higher than", "more than quoted", "309", "2000",
+    ],
+    "Technical trust & service outcome": [
+        "repair", "fixed", "not fixed", "still not working", "damage", "technician", "quality",
+        "problem", "issue", "workmanship", "warranty", "fault", "incomplete", "not completed",
+        "poor cleaning", "cleaning was incomplete", "did not solve", "didn't solve",
+    ],
+    "Service experience & professional conduct": [
+        "rude", "polite", "professional", "behaviour", "behavior", "hygiene", "staff",
+        "communication", "courteous", "unprofessional", "friendly", "respectful",
+    ],
+    "Category fit / general experience": [
+        "cleaning", "salon", "massage", "ac service", "plumbing", "electrician", "appliance",
+        "home service", "experience", "deep clean", "beauty service",
+    ],
+    "Provider choice / off-platform workaround": [
+        "local provider", "local technician", "outside provider", "directly", "offline",
+        "society", "whatsapp", "other provider", "booked elsewhere", "neighbourhood provider",
+    ],
+}
+
+POSITIVE = [
+    "good", "great", "excellent", "professional", "quick", "helpful", "satisfied", "fixed",
+    "smooth", "on time", "polite", "recommend", "friendly", "resolved", "completed well",
+]
+NEGATIVE = [
+    "bad", "poor", "worst", "rude", "late", "delay", "cancel", "not fixed", "damage",
+    "overcharged", "expensive", "refund", "disappointed", "cheated", "unprofessional",
+    "no show", "incomplete", "not transparent", "higher than", "still not working",
+]
+FUTURE_YES = [
+    "i will book again", "i would book again", "would book again", "i will use again",
+    "i would use again", "next time i will", "next time i'll", "would return",
+    "definitely use again", "plan to book again",
+]
+FUTURE_NO = [
+    "never again", "never book again", "will never book again", "will not book", "won't book", "wont book", "will not use again",
+    "won't use again", "wont use again", "not use again", "never use", "avoid this service",
+    "will not return", "would not return",
+]
+FUTURE_UNCERTAIN = ["not sure if i will", "not sure whether i will", "not sure if i would", "not sure whether i would", "might not", "maybe i will", "unsure whether i will"]
+PAST_REPEAT = [
+    "booked again", "have booked again", "used again", "second time", "multiple times",
+    "twice before", "three times", "regular customer", "repeat customer", "booked them before",
+]
+NEGATORS = {"not", "no", "never", "neither", "without", "hardly", "isn't", "wasn't", "weren't", "don't", "didn't", "can't", "cannot", "won't"}
+
+
+def phrase_hits(text, phrases):
+    found = []
+    padded = f" {text.lower()} "
+    for phrase in phrases:
+        p = phrase.lower().strip()
+        if p and re.search(r"(?<![a-z0-9])" + re.escape(p) + r"(?![a-z0-9])", padded):
+            found.append(phrase)
+    return found
+
+
+def evidence_sentences(review, phrases):
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", review) if s.strip()]
+    found = []
+    for sentence in sentences:
+        low = sentence.lower()
+        if any(p.lower() in low for p in phrases):
+            found.append(sentence)
+    return list(dict.fromkeys(found))[:5]
+
+
+def analyse_rules(review):
+    text = re.sub(r"\s+", " ", review).strip()
+    low = text.lower()
+    theme_scores = {theme: len(phrase_hits(low, terms)) for theme, terms in THEMES.items()}
+    ranked = sorted(theme_scores.items(), key=lambda x: (-x[1], x[0]))
+    matched_themes = [name for name, score in ranked if score > 0]
+    primary = matched_themes[0] if matched_themes else "Unclear / insufficient detail"
+    secondary = matched_themes[1:3]
+
+    pos_hits = phrase_hits(low, POSITIVE)
+    neg_hits = phrase_hits(low, NEGATIVE)
+    # Guard against common negated positive phrases (e.g. "not good", "not helpful").
+    negated_positive = []
+    for term in list(pos_hits):
+        pattern = r"\b(?:not|never|no|hardly|isn't|wasn't|don't|didn't)\s+" + re.escape(term) + r"\b"
+        if re.search(pattern, low):
+            negated_positive.append(term)
+            pos_hits.remove(term)
+            neg_hits.append(f"not {term}")
+
+    if pos_hits and neg_hits:
+        sentiment = "Mixed"
+    elif neg_hits:
+        sentiment = "Negative"
+    elif pos_hits:
+        sentiment = "Positive"
+    else:
+        sentiment = "Neutral / unclear"
+
+    yes_hits = phrase_hits(low, FUTURE_YES)
+    no_hits = phrase_hits(low, FUTURE_NO)
+    uncertain_hits = phrase_hits(low, FUTURE_UNCERTAIN)
+    if uncertain_hits:
+        future_intent = "Unknown"
+    elif yes_hits and no_hits:
+        future_intent = "Conflicting / needs review"
+    elif yes_hits:
+        future_intent = "Yes"
+    elif no_hits:
+        future_intent = "No"
+    else:
+        future_intent = "Unknown"
+
+    past_hits = phrase_hits(low, PAST_REPEAT)
+    past_repeat_signal = "Explicit past repeat signal present" if past_hits else "Not established from this review"
+
+    all_matches = len(pos_hits) + len(neg_hits) + sum(theme_scores.values())
+    if not matched_themes or all_matches <= 1:
+        evidence_strength = "Low"
+    elif len(matched_themes) >= 2 or (pos_hits and neg_hits):
+        evidence_strength = "Medium"
+    else:
+        evidence_strength = "Medium"
+
+    if sentiment == "Negative":
+        pain = f"Potential customer friction related to {primary.lower()}. Treat this as a hypothesis and verify the exact incident and context."
+    elif sentiment == "Mixed":
+        pain = f"The review contains positive and negative signals. Investigate the negative evidence associated with {primary.lower()} without losing the positive context."
+    elif sentiment == "Positive":
+        pain = "No clear negative pain point was detected by the first-pass rules; identify the experience driver behind satisfaction."
+    else:
+        pain = "Insufficient sentiment evidence. Human review is needed before assigning a pain-point interpretation."
+
+    caveats = []
+    if not matched_themes:
+        caveats.append("No taxonomy phrase matched; theme is left unclear rather than guessed.")
+    if negated_positive:
+        caveats.append("A positive phrase appeared in a negated context and was treated as negative evidence.")
+    if future_intent == "Unknown":
+        caveats.append("No clear explicit future-use commitment was established (or the wording expresses uncertainty). Unknown is not the same as No.")
+    if future_intent == "Conflicting / needs review":
+        caveats.append("Both positive and negative future-use phrases were found; manual adjudication is required.")
+    if past_hits:
+        caveats.append("Past repeat wording is separate from future intent and does not establish a completed repeat within 90 days.")
+
+    return {
+        "method": "Transparent rules-based NLP baseline",
+        "sentiment": sentiment,
+        "primary_theme": primary,
+        "secondary_themes": secondary,
+        "all_detected_themes": matched_themes,
+        "future_booking_intent": future_intent,
+        "past_repeat_signal": past_repeat_signal,
+        "pain_point_hypothesis": pain,
+        "evidence_strength": evidence_strength,
+        # Use polarity-filtered matches so a negated positive term such as
+        # "not fixed" cannot appear in the Positive evidence panel.
+        "positive_evidence": evidence_sentences(text, pos_hits),
+        "negative_evidence": evidence_sentences(text, neg_hits),
+        "matched_positive_terms": pos_hits,
+        "matched_negative_terms": neg_hits,
+        "negated_positive_terms": negated_positive,
+        "future_yes_phrases": yes_hits,
+        "future_no_phrases": no_hits,
+        "future_uncertainty_phrases": uncertain_hits,
+        "past_repeat_phrases": past_hits,
+        "theme_scores": theme_scores,
+        "caveats": caveats,
+        "explanation": "Labels are generated from explicit phrase matches in the supplied text. Evidence strength is a qualitative rule-based indicator, not a calibrated probability or model confidence score.",
+    }
+
+
+def analyse_with_gemini(review, api_key, model_name):
+    """Optional LLM pass. If unavailable or malformed, caller falls back to rules."""
+    from google import genai
+    client = genai.Client(api_key=api_key)
+    prompt = f'''You are a cautious qualitative customer-research analyst for a home-services product.
+Classify ONLY what the review explicitly supports. Do not infer actual bookings, dates, prevalence, or root causes.
+Return valid JSON only with keys: sentiment (Positive/Negative/Mixed/Neutral / unclear), primary_theme (one of: {list(THEMES.keys()) + ['Unclear / insufficient detail']}), secondary_themes (array), future_booking_intent (Yes/No/Unknown/Conflicting / needs review), past_repeat_signal (string), pain_point_hypothesis (string), positive_evidence (array of exact short quotes), negative_evidence (array of exact short quotes), caveats (array), explanation (string).
+Important: intent to book again is NOT a completed repeat booking. Unknown is not No. Do not call a hypothesis a verified root cause.
+Review: {review}'''
+    response = client.models.generate_content(model=model_name, contents=prompt)
+    raw = (response.text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+    data = json.loads(raw)
+    required = ["sentiment", "primary_theme", "secondary_themes", "future_booking_intent", "pain_point_hypothesis", "explanation"]
+    if not all(k in data for k in required):
+        raise ValueError("The model response did not contain the required fields.")
+    allowed_sent = {"Positive", "Negative", "Mixed", "Neutral / unclear"}
+    allowed_theme = set(THEMES) | {"Unclear / insufficient detail"}
+    allowed_intent = {"Yes", "No", "Unknown", "Conflicting / needs review"}
+    if data["sentiment"] not in allowed_sent or data["primary_theme"] not in allowed_theme or data["future_booking_intent"] not in allowed_intent:
+        raise ValueError("The model returned a label outside the approved taxonomy.")
+    data["method"] = f"Gemini LLM ({model_name}) — human validation required"
+    data.setdefault("past_repeat_signal", "Not established unless explicitly stated")
+    data.setdefault("positive_evidence", [])
+    data.setdefault("negative_evidence", [])
+    # Evidence must be verbatim text from the submitted review.
+    data["positive_evidence"] = [q for q in data["positive_evidence"] if isinstance(q, str) and q.strip() and q.strip() in review]
+    data["negative_evidence"] = [q for q in data["negative_evidence"] if isinstance(q, str) and q.strip() and q.strip() in review]
+    data.setdefault("caveats", [])
+    data.setdefault("secondary_themes", [])
+    data["evidence_strength"] = "LLM-assessed; not calibrated"
+    return data
+
+
+def run_analysis(review, mode, api_key=None, model_name="gemini-3.5-flash-lite"):
+    if mode == "Gemini LLM (optional)" and api_key:
+        try:
+            return analyse_with_gemini(review, api_key, model_name), "Gemini analysis completed. Validate every output against the original text."
+        except Exception as exc:
+            # Show a useful diagnostic while ensuring the API key is never echoed.
+            detail = " ".join(str(exc).split())
+            if api_key:
+                detail = detail.replace(api_key, "[REDACTED API KEY]")
+            detail = detail[:500] if detail else "No additional error message was provided."
+            return analyse_rules(review), (
+                f"Gemini call failed ({type(exc).__name__}): {detail} "
+                "Transparent rules-based fallback was used."
+            )
+    return analyse_rules(review), "Transparent rules-based analysis completed. No external API call was made."
+
+
+def make_record(review, result, status="Pending human review"):
+    return {
+        "review": review,
+        "engine_output": result,
+        "human_review_status": status,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ------------------------------- Styling -----------------------------------
+st.markdown("""
+<style>
+.block-container {padding-top: 1.8rem; padding-bottom: 3rem; max-width: 1180px;}
+.hero {padding: 1.2rem 1.4rem; border-radius: 16px; background: linear-gradient(115deg,#10243a,#174d59); color: #f7fbff; margin-bottom: 1rem;}
+.hero p {color:#d9e8ef; margin-bottom:0;}
+.small-note {font-size:0.88rem; color: #64748b;}
+div[data-testid="stMetric"] {background:rgba(120,140,160,.09); border:1px solid rgba(120,140,160,.22); padding:12px; border-radius:12px;}
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown('<div class="hero"><h1>🔎 HomeNext — Review Intelligence</h1><p>Customer-feedback discovery engine | Urban Company Consumer Growth | Classify → inspect evidence → human adjudication</p></div>', unsafe_allow_html=True)
+st.caption("A research prototype for structured first-pass review analysis. It does not measure actual 90-day retention from review text.")
+
+with st.sidebar:
+    st.header("Analysis settings")
+    mode = st.radio("Engine mode", ["Transparent rules baseline", "Gemini LLM (optional)"], index=0,
+                    help="The baseline works without a key. Gemini requires your own Google AI Studio API key and may incur quota limits.")
+    api_key = ""
+    model_name = "gemini-3.5-flash-lite"
+    if mode == "Gemini LLM (optional)":
+        api_key = st.text_input("Google AI Studio API key", type="password", help="Used only for this session; do not paste the key into a review or share it.")
+        model_name = st.selectbox("Gemini model", ["gemini-3.5-flash-lite"], index=0)
+        if not api_key:
+            st.warning("Add your API key to run Gemini. The app will use the rules baseline until then.")
+    st.divider()
+    st.markdown("**Research guardrails**")
+    st.caption("• Unknown ≠ No\n\n• Intent ≠ completed repeat booking\n\n• Themes are hypotheses, not verified root causes\n\n• Public feedback is not a representative sample")
+    st.caption("Do not upload names, phone numbers, addresses or other personal information.")
+
+single_tab, batch_tab, method_tab = st.tabs(["Single review", "Batch analysis", "Method & limitations"])
+
+with single_tab:
+    left, right = st.columns([1.35, 0.85], gap="large")
+    with left:
+        st.subheader("Analyse a customer review")
+        sample = "I booked at INR 309, but the on-site quote became INR 2,000. I felt the pricing was not transparent. I am not sure whether I will book again."
+        with st.expander("Load the project example"):
+            st.write(sample)
+            if st.button("Use this example", key="use_sample"):
+                st.session_state["review_input"] = sample
+        review = st.text_area("Customer review", key="review_input", height=190,
+                              placeholder="Paste one anonymised customer review here...")
+        analyse_btn = st.button("Analyse review", type="primary", use_container_width=True)
+    with right:
+        st.subheader("What this engine returns")
+        st.markdown("- Sentiment and detected themes\n- Exact evidence snippets\n- Future-use intent (kept separate from past repeat)\n- Pain-point hypothesis and caveats\n- Human review and downloadable audit record")
+        st.info("For a defensible research workflow, inspect the evidence and correct the output before using it in a product decision.")
+
+    if analyse_btn:
+        if len(review.strip()) < 12:
+            st.warning("Please enter a little more review text (at least 12 characters).")
+        elif len(review) > 8000:
+            st.warning("Please keep each review under 8,000 characters.")
+        else:
+            result, notice = run_analysis(review.strip(), mode, api_key, model_name)
+            st.session_state["active_review"] = review.strip()
+            st.session_state["active_result"] = result
+            st.session_state["analysis_notice"] = notice
+            st.session_state["active_record_id"] = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+
+    if "active_result" in st.session_state:
+        result = st.session_state["active_result"]
+        st.divider()
+        st.subheader("Structured analysis")
+        notice = st.session_state.get("analysis_notice", "Analysis completed.")
+        if notice.startswith("Gemini call failed"):
+            st.error(notice)
+        else:
+            st.success(notice)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Sentiment", result.get("sentiment", "—"))
+        m2.metric("Primary theme", result.get("primary_theme", "—"))
+        m3.metric("Future intent", result.get("future_booking_intent", "Unknown"))
+        m4.metric("Evidence strength", result.get("evidence_strength", "—"))
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Other detected themes**")
+            themes = result.get("secondary_themes") or result.get("all_detected_themes", [])[1:]
+            st.write(", ".join(themes) if themes else "No additional theme detected.")
+            st.markdown("**Past repeat signal**")
+            st.write(result.get("past_repeat_signal", "Not established from this review"))
+        with c2:
+            st.markdown("**Pain-point hypothesis**")
+            st.write(result.get("pain_point_hypothesis", "Needs human review."))
+            st.markdown("**Method**")
+            st.write(result.get("method", "Not specified"))
+
+        ev1, ev2 = st.columns(2)
+        with ev1:
+            st.markdown("**Positive evidence**")
+            for item in result.get("positive_evidence", []): st.success(item)
+            if not result.get("positive_evidence"): st.caption("No positive evidence snippet detected.")
+        with ev2:
+            st.markdown("**Negative evidence**")
+            for item in result.get("negative_evidence", []): st.error(item)
+            if not result.get("negative_evidence"): st.caption("No negative evidence snippet detected.")
+
+        with st.expander("Full audit details"):
+            st.json(result)
+            st.markdown("**Theme match counts (not probabilities)**")
             scores = result.get("theme_scores", {})
             if scores: st.bar_chart(pd.DataFrame({"Matched phrases": scores}).sort_values("Matched phrases", ascending=False))
             st.write(result.get("explanation", ""))
